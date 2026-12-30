@@ -2,6 +2,7 @@
 #include <iomanip>
 #include <limits>
 #include <sstream>
+#include <algorithm>
 
 #include <GxEPD2_BW.h>
 #include <NimBLEDevice.h>
@@ -71,9 +72,64 @@ std::string BLE_NAME = "INKTF";
 // (e.g. to a disabled no-op) in one place if we ever want a quiet build.
 #define Debug Serial
 
-// Any dashboard change repaints the full panel. This avoids stale regions
-// and keeps the 7.5" layout predictable.
-static bool DISPLAY_DIRTY = true;
+// Dirty regions are coalesced during the BLE debounce window. Partial updates
+// keep the dashboard responsive; periodic full updates clear e-paper ghosting.
+struct DirtyRegion {
+    bool pending = true;
+    bool full = true;
+    int16_t x0 = 0;
+    int16_t y0 = 0;
+    int16_t x1 = 800;
+    int16_t y1 = 480;
+
+    void markFull()
+    {
+        pending = true;
+        full = true;
+        x0 = 0;
+        y0 = 0;
+        x1 = 800;
+        y1 = 480;
+    }
+
+    void markRect(int16_t x, int16_t y, int16_t w, int16_t h)
+    {
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        x = std::max<int16_t>(0, x);
+        y = std::max<int16_t>(0, y);
+        int16_t right = std::min<int16_t>(800, x + w);
+        int16_t bottom = std::min<int16_t>(480, y + h);
+        if (right <= x || bottom <= y) {
+            return;
+        }
+
+        if (!pending || full) {
+            x0 = x;
+            y0 = y;
+            x1 = right;
+            y1 = bottom;
+        } else {
+            x0 = std::min(x0, x);
+            y0 = std::min(y0, y);
+            x1 = std::max(x1, right);
+            y1 = std::max(y1, bottom);
+        }
+        pending = true;
+        full = false;
+    }
+
+    void clear()
+    {
+        pending = false;
+        full = false;
+    }
+};
+
+static DirtyRegion DISPLAY_DIRTY;
+static uint8_t PARTIAL_UPDATE_COUNT = 0;
+static constexpr uint8_t FULL_REFRESH_INTERVAL = 8;
 
 bool INVERTED = false;
 #define FG_COLOR (INVERTED ? GxEPD_WHITE : GxEPD_BLACK)
@@ -298,20 +354,32 @@ static void boxRectForIndex(uint8_t index, int16_t &x, int16_t &y, int16_t &w, i
 
 static void markDashboardDirty()
 {
-    DISPLAY_DIRTY = true;
+    DISPLAY_DIRTY.markFull();
 }
 
-static void scheduleDashboardRefresh(unsigned long delayMs = 100)
+static void markDashboardRect(int16_t x, int16_t y, int16_t w, int16_t h)
 {
+    DISPLAY_DIRTY.markRect(x, y, w, h);
+}
+
+static void scheduleRegionRefresh(int16_t x, int16_t y, int16_t w, int16_t h,
+                                  unsigned long delayMs = 100)
+{
+    bool wasIdle = IDLE_MODE;
     exitIdleMode();
-    markDashboardDirty();
+    if (wasIdle) {
+        markDashboardDirty();
+    } else {
+        markDashboardRect(x, y, w, h);
+    }
     DISP_DEBOUNCE = delayMs;
 }
 
-static void scheduleActiveRefresh(unsigned long delayMs = 100)
+static void scheduleActiveRegionRefresh(int16_t x, int16_t y, int16_t w, int16_t h,
+                                        unsigned long delayMs = 100)
 {
     if (!IDLE_MODE) {
-        markDashboardDirty();
+        markDashboardRect(x, y, w, h);
         DISP_DEBOUNCE = delayMs;
     }
 }
@@ -618,7 +686,7 @@ class StatusLineCallbacks : public NimBLECharacteristicCallbacks
             return;
         }
         if (changed) {
-            scheduleDashboardRefresh();
+            scheduleRegionRefresh(HEADER_X, 0, 800 - HEADER_X, BOX_TOP_Y - 5);
         }
     }
 } STATUS_CALLBACKS; // }}}
@@ -644,7 +712,9 @@ class KeyValCallbacks : public NimBLECharacteristicCallbacks
             }
             STATE.keyvals[msg.index].key = boundedString(msg.key, sizeof(msg.key));
             STATE.keyvals[msg.index].val = boundedString(msg.val, sizeof(msg.val));
-            scheduleDashboardRefresh();
+            int16_t x, y, w, h;
+            boxRectForIndex(msg.index, x, y, w, h);
+            scheduleRegionRefresh(x, y, w, h);
         } else {
             Debug.print("got bad keyval write, size: ");
             Debug.println(value.length());
@@ -693,7 +763,9 @@ class VectorCallbacks : public NimBLECharacteristicCallbacks
                 STATE.sparks[msg.index].points.emplace_back(msg.values[i] / 255.0,
                                                             msg.values[i + 1] / 255.0);
             }
-            scheduleDashboardRefresh();
+            int16_t x, y, w, h;
+            boxRectForIndex((uint8_t)(msg.index + 3), x, y, w, h);
+            scheduleRegionRefresh(x, y, w, h);
         } else {
             Debug.print("got bad vectors write, size: ");
             Debug.println(value.length());
@@ -708,7 +780,7 @@ class FlushCallbacks : public NimBLECharacteristicCallbacks
         STATE.hostMsg = characteristic->getValue();
         // any incoming data implies active use, so leave idle mode and
         // redraw the dashboard instead of staying on the sleep screen.
-        scheduleDashboardRefresh();
+        scheduleRegionRefresh(0, 450, 800, 30);
     }
 } FLUSH_CALLBACKS; // }}}
 
@@ -761,6 +833,9 @@ void setup()
 
     Debug.println("initializing display");
     STATE.reset();
+    // GxEPD2 uses the global SPI bus. Bind it to the EE04 wiring instead of
+    // relying on the ESP32-S3's default SPI pins.
+    SPI.begin(EPD_SCK, -1, EPD_MOSI, EPD_CS);
     // init(serial_diag_bitrate, initial, reset_duration_ms, pulldown_rst_mode)
     MF_DISPLAY.init(115200, true, 2, false);
     MF_DISPLAY.setFullWindow();
@@ -768,7 +843,8 @@ void setup()
     drawStatic();
     MF_DISPLAY.display();
     MF_DISPLAY.hibernate();
-    DISPLAY_DIRTY = false;
+    DISPLAY_DIRTY.clear();
+    PARTIAL_UPDATE_COUNT = 0;
     DISP_DEBOUNCE = 0;
 
     Debug.println("starting ble advert");
@@ -828,7 +904,7 @@ void loop()
             (STATE.batteryPresent && abs(was_mv - STATE.batteryMv) >= 50)) {
             // >=50 mV change is worth redrawing for. Smaller ripples are
             // just ADC noise.
-            scheduleActiveRefresh();
+            scheduleActiveRegionRefresh(0, 450, 800, 30);
         }
         BAT_POLL = BAT_INTERVAL_MS;
     } else {
@@ -867,7 +943,7 @@ void loop()
     if (DISP_DEBOUNCE > 0 && DISP_DEBOUNCE > delta) {
         DISP_DEBOUNCE -= delta;
     } else if (DISP_DEBOUNCE > 0) {
-        Debug.println("drawing full dashboard to display");
+        Debug.println("drawing dashboard to display");
         DISP_DEBOUNCE = 0;
 
         // while idle, the sleep screen is the source of truth; skip the
@@ -875,15 +951,39 @@ void loop()
         // battery-only change doesn't keep accumulating). exitIdleMode()
         // sets DISP_DEBOUNCE = 10, which forces the next iteration to
         // repaint the dashboard.
-        if (!IDLE_MODE && DISPLAY_DIRTY) {
+        if (!IDLE_MODE && DISPLAY_DIRTY.pending) {
+            bool fullRefresh = DISPLAY_DIRTY.full ||
+                               PARTIAL_UPDATE_COUNT >= FULL_REFRESH_INTERVAL;
             MF_DISPLAY.init(115200, false, 2, false);
-            MF_DISPLAY.setFullWindow();
-            MF_DISPLAY.fillScreen(BG_COLOR);
+            int16_t x = 0;
+            int16_t y = 0;
+            int16_t w = MF_DISPLAY.width();
+            int16_t h = MF_DISPLAY.height();
+            if (fullRefresh) {
+                MF_DISPLAY.setFullWindow();
+                MF_DISPLAY.fillScreen(BG_COLOR);
+            } else {
+                x = DISPLAY_DIRTY.x0 & ~0x07;
+                y = DISPLAY_DIRTY.y0;
+                w = (int16_t)(((DISPLAY_DIRTY.x1 - x) + 7) & ~0x07);
+                h = DISPLAY_DIRTY.y1 - y;
+                if (x + w > MF_DISPLAY.width()) {
+                    w = MF_DISPLAY.width() - x;
+                }
+                MF_DISPLAY.setPartialWindow(x, y, w, h);
+                MF_DISPLAY.fillRect(x, y, w, h, BG_COLOR);
+            }
             drawStatic();
-            MF_DISPLAY.display();
+            if (fullRefresh) {
+                MF_DISPLAY.display();
+                PARTIAL_UPDATE_COUNT = 0;
+            } else {
+                MF_DISPLAY.displayWindow(x, y, w, h);
+                PARTIAL_UPDATE_COUNT++;
+            }
             MF_DISPLAY.hibernate();
+            DISPLAY_DIRTY.clear();
         }
-        DISPLAY_DIRTY = false;
         Debug.println("drew to display");
     }
 
